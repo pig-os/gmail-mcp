@@ -4,6 +4,7 @@ import "./runtime-shim";
 const { GmailMCP, default: worker } = await import("../src/index");
 
 type Handler = (args: Record<string, unknown>) => Promise<{ content: { text: string }[] }>;
+type Hints = { readOnlyHint: boolean; destructiveHint?: boolean };
 type Route = (url: string, init: RequestInit) => unknown;
 
 const realFetch = globalThis.fetch;
@@ -44,10 +45,14 @@ function serveGmail(routes: [RegExp, Route][]) {
 
 function makeAgent(email = "me@example.com") {
 	const handlers = new Map<string, Handler>();
+	const hints = new Map<string, Hints>();
 	const storage = new Map<string, unknown>();
 	const agent = Object.create(GmailMCP.prototype) as Record<string, unknown>;
 	agent.server = {
-		tool: (name: string, _d: string, _s: unknown, cb: Handler) => handlers.set(name, cb),
+		tool: (name: string, _d: string, _s: unknown, hint: Hints, cb: Handler) => {
+			handlers.set(name, cb);
+			hints.set(name, hint);
+		},
 	};
 	agent.props = {
 		email,
@@ -71,7 +76,7 @@ function makeAgent(email = "me@example.com") {
 		},
 	};
 	agent.env = { GOOGLE_CLIENT_ID: "id", GOOGLE_CLIENT_SECRET: "secret" };
-	return { agent, handlers, storage };
+	return { agent, handlers, hints, storage };
 }
 
 async function boot(email?: string) {
@@ -1258,5 +1263,41 @@ describe("forwarding a long message", () => {
 		);
 		expect(carried).toContain("Paragraph 299:");
 		expect(carried).not.toContain("truncated:");
+	});
+});
+
+describe("tool hints", () => {
+	const names = (hints: Map<string, Hints>, keep: (h: Hints) => boolean) =>
+		[...hints]
+			.filter(([, h]) => keep(h))
+			.map(([name]) => name)
+			.sort();
+
+	test("only tools that never change the mailbox are marked read-only", async () => {
+		const { hints } = await boot();
+		expect(names(hints, (h) => h.readOnlyHint)).toEqual([
+			"get_attachment",
+			"get_message",
+			"get_thread",
+			"list_drafts",
+			"list_labels",
+			"search_messages",
+			"whoami",
+		]);
+	});
+
+	test("every tool that sends, deletes or overwrites is marked destructive", async () => {
+		const { hints } = await boot();
+		expect(names(hints, (h) => h.destructiveHint === true)).toEqual([
+			"delete_draft",
+			"delete_label",
+			"forward_message",
+			"reply_all",
+			"send_draft",
+			"send_message",
+			"trash_message",
+			"trash_thread",
+			"update_draft",
+		]);
 	});
 });
