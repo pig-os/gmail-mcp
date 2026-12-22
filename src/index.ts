@@ -41,6 +41,13 @@ import {
 import { GoogleHandler } from "./google-handler";
 import { BodyTooLarge, type Props, readBoundedBody, refreshGoogleToken } from "./utils";
 
+// Hints a client can use to decide when to ask first. Search and read tools never
+// change the mailbox. DESTROYS covers mail that leaves the account, and anything
+// removed or overwritten. Clients treat hints as advice, not as a guard.
+const READS = { readOnlyHint: true, openWorldHint: true } as const;
+const WRITES = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
+const DESTROYS = { readOnlyHint: false, destructiveHint: true, openWorldHint: true } as const;
+
 type TokenCache = { accessToken: string; expiresAt: number };
 
 // Gmail returns more than this server reads, and the shape differs by endpoint.
@@ -805,6 +812,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"whoami",
 			`Show which Gmail account this connection is bound to (${account})`,
 			{},
+			READS,
 			async () => this.text(await this.api("/profile")),
 		);
 
@@ -816,6 +824,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				maxResults: z.number().int().min(1).max(50).default(10),
 				pageToken: z.string().optional().describe("nextPageToken from a previous search"),
 			},
+			READS,
 			async ({ query, maxResults, pageToken }) => {
 				const params = new URLSearchParams({ q: query, maxResults: String(maxResults) });
 				if (pageToken) params.set("pageToken", pageToken);
@@ -840,6 +849,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"get_message",
 			`Read a full message from ${account}, including decoded body text`,
 			{ messageId: z.string() },
+			READS,
 			async ({ messageId }) => {
 				const m = await this.api<GmailMessage>(
 					`/messages/${encodeURIComponent(messageId)}?format=full`,
@@ -870,6 +880,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					.default(10)
 					.describe("Newest messages are kept when a thread exceeds this"),
 			},
+			READS,
 			async ({ threadId, includeBodies, maxMessages }) => {
 				// A metadata read returns every header of every message — Received
 				// chains, DKIM and ARC signatures, List-* — where five are read.
@@ -926,7 +937,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			},
 		);
 
-		this.server.tool("list_labels", `List labels in ${account}`, {}, async () => {
+		this.server.tool("list_labels", `List labels in ${account}`, {}, READS, async () => {
 			const l = await this.api<LabelList>("/labels");
 			return this.text((l.labels ?? []).map((x) => ({ id: x.id, name: x.name, type: x.type })));
 		});
@@ -939,6 +950,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				addLabelIds: z.array(z.string()).default([]),
 				removeLabelIds: z.array(z.string()).default([]),
 			},
+			WRITES,
 			async ({ messageId, addLabelIds, removeLabelIds }) => {
 				// The modify/trash responses carry no payload, so headers would be
 				// empty; report the label state that actually changed.
@@ -954,6 +966,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"trash_message",
 			`Move a message to the trash in ${account} (reversible for 30 days)`,
 			{ messageId: z.string() },
+			DESTROYS,
 			async ({ messageId }) => {
 				const m = await this.api(`/messages/${encodeURIComponent(messageId)}/trash`, {
 					method: "POST",
@@ -990,6 +1003,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					.default(true)
 					.describe("When replying, quote the original under the body"),
 			},
+			WRITES,
 			async ({ replyToMessageId, quote, to, subject, body, ...rest }) => {
 				if (replyToMessageId) {
 					return this.createReplyDraft({ replyToMessageId, quote, to, subject, body, ...rest });
@@ -1044,6 +1058,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					.optional()
 					.describe("Omit to keep the images the draft's HTML shows; [] removes them"),
 			},
+			DESTROYS,
 			async ({
 				draftId,
 				to,
@@ -1124,6 +1139,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"send_draft",
 			`Send an existing draft from ${account}`,
 			{ draftId: z.string() },
+			DESTROYS,
 			async ({ draftId }) => {
 				const m = await this.api("/drafts/send", {
 					method: "POST",
@@ -1137,6 +1153,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"delete_draft",
 			`Delete a draft in ${account} permanently (drafts have no trash)`,
 			{ draftId: z.string() },
+			DESTROYS,
 			async ({ draftId }) => {
 				await this.api(`/drafts/${encodeURIComponent(draftId)}`, { method: "DELETE" });
 				return this.text({ deleted: draftId });
@@ -1150,6 +1167,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				maxResults: z.number().int().min(1).max(50).default(10),
 				pageToken: z.string().optional().describe("nextPageToken from a previous listing"),
 			},
+			READS,
 			async ({ maxResults, pageToken }) => {
 				// Without a page token the drafts past the first page cannot be
 				// reached at all: the listing is the only place their ids appear.
@@ -1183,6 +1201,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				filename: z.string(),
 				contentType: z.string().describe("Media type, e.g. application/pdf"),
 			},
+			WRITES,
 			async ({ filename, contentType }) => {
 				await this.assertSessionOwner();
 				await this.assertWithinRate();
@@ -1237,6 +1256,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					.string()
 					.describe("Standard base64; every chunk before the last must carry no padding"),
 			},
+			WRITES,
 			async ({ stagingId, content }) => {
 				await this.assertSessionOwner();
 				await this.assertWithinRate();
@@ -1275,6 +1295,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"stage_attachment_finish",
 			`Seal a staged attachment in ${account} so messages and drafts can attach it by stagingId`,
 			{ stagingId: z.string() },
+			WRITES,
 			async ({ stagingId }) => {
 				await this.assertSessionOwner();
 				await this.assertWithinRate();
@@ -1306,6 +1327,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 						"Message-ID header value of the message being replied to; a Gmail message id is resolved to it",
 					),
 			},
+			DESTROYS,
 			async ({
 				to,
 				subject,
@@ -1361,6 +1383,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				attachments: z.array(filePartSchema).default([]),
 				inlineImages: z.array(inlineImageSchema).default([]),
 			},
+			DESTROYS,
 			async ({ messageId, body, htmlBody, attachments, inlineImages }) => {
 				const reply = await this.replyContext(messageId);
 				if (reply.to.length === 0) {
@@ -1402,6 +1425,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					.default(false)
 					.describe("Re-attach the original's files, within the attachment size budget"),
 			},
+			DESTROYS,
 			async ({ messageId, to, cc, body, htmlBody, includeAttachments }) => {
 				const original = await this.api<GmailMessage>(
 					`/messages/${encodeURIComponent(messageId)}?format=full`,
@@ -1506,6 +1530,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 					.default(false)
 					.describe("Return only decoded text for text/* attachments, no base64"),
 			},
+			READS,
 			async ({ messageId, attachmentId, filename, textOnly }) => {
 				// The part's declared type decides whether decoding to text is
 				// meaningful; decoding a PDF as UTF-8 would return pages of noise.
@@ -1593,6 +1618,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"untrash_message",
 			`Restore a message from the trash in ${account}`,
 			{ messageId: z.string() },
+			WRITES,
 			async ({ messageId }) => {
 				const m = await this.api(`/messages/${encodeURIComponent(messageId)}/untrash`, {
 					method: "POST",
@@ -1609,6 +1635,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				addLabelIds: z.array(z.string()).default([]),
 				removeLabelIds: z.array(z.string()).default([]),
 			},
+			WRITES,
 			async ({ threadId, addLabelIds, removeLabelIds }) => {
 				const t = await this.api<{ id?: string; messages?: GmailMessage[] }>(
 					`/threads/${encodeURIComponent(threadId)}/modify`,
@@ -1625,6 +1652,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"trash_thread",
 			`Move a whole thread to the trash in ${account} (reversible for 30 days)`,
 			{ threadId: z.string() },
+			DESTROYS,
 			async ({ threadId }) => {
 				const t = await this.api(`/threads/${encodeURIComponent(threadId)}/trash`, {
 					method: "POST",
@@ -1637,6 +1665,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"untrash_thread",
 			`Restore a whole thread from the trash in ${account}`,
 			{ threadId: z.string() },
+			WRITES,
 			async ({ threadId }) => {
 				const t = await this.api(`/threads/${encodeURIComponent(threadId)}/untrash`, {
 					method: "POST",
@@ -1653,6 +1682,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 				addLabelIds: z.array(z.string()).default([]),
 				removeLabelIds: z.array(z.string()).default([]),
 			},
+			WRITES,
 			async ({ messageIds, addLabelIds, removeLabelIds }) => {
 				await this.api("/messages/batchModify", {
 					method: "POST",
@@ -1666,6 +1696,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"create_label",
 			`Create a label in ${account}`,
 			{ name: z.string().describe("Nested labels use '/', e.g. Projects/Website") },
+			WRITES,
 			async ({ name }) => {
 				const l = await this.api("/labels", {
 					method: "POST",
@@ -1683,6 +1714,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"update_label",
 			`Rename a label in ${account}`,
 			{ labelId: z.string(), name: z.string() },
+			WRITES,
 			async ({ labelId, name }) => {
 				const l = await this.api(`/labels/${encodeURIComponent(labelId)}`, {
 					method: "PATCH",
@@ -1696,6 +1728,7 @@ export class GmailMCP extends McpAgent<Env, Record<string, never>, Props> {
 			"delete_label",
 			`Delete a label in ${account} (messages keep their other labels)`,
 			{ labelId: z.string() },
+			DESTROYS,
 			async ({ labelId }) => {
 				await this.api(`/labels/${encodeURIComponent(labelId)}`, { method: "DELETE" });
 				return this.text({ deleted: labelId });
